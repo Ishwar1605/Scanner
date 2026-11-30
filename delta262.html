@@ -169,6 +169,8 @@ footer{color:var(--faint);font-size:11px;margin-top:18px;line-height:1.6}
   <button class="dtab" data-d="2">2%</button>
   <button class="dtab on" data-d="3">3%</button>
   <button class="dtab" data-d="5">5%</button>
+  <button class="dtab" data-d="10">10%</button>
+  <button class="dtab" data-d="999" title="Drop the distance cap entirely. The open must still be on the correct side of the EMA21 - that is the 'allow wrong side by %' setting, not this one.">no cap</button>
   <button id="btnLive" class="ltab on" title="Poll every symbol's current price in a single request and update the Last column and the open chart's forming candle. Gates are NOT re-evaluated - press Scan or leave Auto on for those.">live</button>
   <button id="btnAlert" class="atab on" title="Beep, show a banner and badge the tab title when a symbol turns LONG or SHORT that was not signalling on the previous pass. Only fires while this page is open and running.">alerts</button>
   <button id="btnE21" class="e21tab" title="Keep only symbols whose 1D EMA21 agrees with their signal: a LONG must be trading above its daily EMA21, a SHORT below it. Uses the live price when the feed is on, otherwise the daily close. A symbol whose 1D EMA21 cannot be computed yet is hidden while this is on.">ema21</button>
@@ -190,10 +192,16 @@ footer{color:var(--faint);font-size:11px;margin-top:18px;line-height:1.6}
   &nbsp;&middot;&nbsp; <b>4/6</b> &mdash; evaluated, that many conditions passed on its stronger side; hover to see which failed, click to open it.
   &nbsp;&middot;&nbsp; <b>&middot;</b> &mdash; not enough history on that timeframe.
   <br><b>Conditions</b>, per timeframe: open on the correct side of EMA21 and within the distance cap &middot;
-  RSI21 vs WMA21 &middot; RSI/WMA21 spread gap &middot; WMA5 vs WMA21 &middot; candle colour &mdash; a long needs
+  RSI21 vs WMA21 &middot; RSI/WMA21 spread gap &middot; WMA5 vs WMA21 <b>held for 3 candles</b>
+  (this one and the previous two) &middot; candle colour &mdash; a long needs
   a GREEN candle and a short a RED one, always. With <b>flip</b> on, that same gate also demands the previous
   candle be the opposite colour, so a symbol fires on the turn rather than on every candle of a run.
   The 4H column adds the 1D bias, so 4H scores out of one more than 1D.
+  <br><b>1D bias</b> is the Day's own momentum direction and nothing else: BULL when the
+  daily RSI21 sits above its daily WMA21, BEAR when below. It ignores price, the EMA
+  distance and the fan. With the filter on, a 4H LONG also needs that to read BULL, so a
+  4H signal never fights the Day. The column is computed from the same daily series as
+  the 1D cell beside it, so the two can never disagree.
   <br><b>The last candle is still forming</b>, so a 4H or 1D cell can change before that candle closes &mdash;
   the colour flip especially. This matches how your TradingView screener reads the live bar.
   <br><b>ema21</b> \u2014 keeps only symbols whose 1D EMA21 agrees with the signal: a LONG above its
@@ -241,7 +249,11 @@ const WANT = {'4h':160, '1d':160};
 
 const $ = id => document.getElementById(id);
 const cfg = () => ({
-  emaLen:+$('cfgEma').value, maxDist:+$('cfgDist').value, wrongMax:+$('cfgWrong').value,
+  // 999 and above is the "no cap" sentinel: the tab writes it into cfgDist, and it
+  // becomes Infinity here so the gate is simply always true on the far side.
+  emaLen:+$('cfgEma').value,
+  maxDist:(+$('cfgDist').value>=999 ? Infinity : +$('cfgDist').value),
+  wrongMax:+$('cfgWrong').value,
   rsiLen:+$('cfgRsi').value, w5:+$('cfgW5').value, w21:+$('cfgW21').value,
   minGap:+$('cfgGap').value, mode:$('cfgMode').value, useHtf:$('cfgHtf').value==='on',
   draw:+$('cfgDraw').value, every:+$('cfgEvery').value,
@@ -330,7 +342,13 @@ async function loadTF(sym,tf){
 //   rsi/w21   -- long needs RSI above WMA21.
 //   gap (g21) -- long needs RSI minus WMA21 to be at least minGap. Not a duplicate of
 //                the test above: that asks which SIDE, this asks HOW FAR.
-//   fan       -- long needs WMA5 above WMA21. Both are WMAs OF THE RSI, not of price.
+//   fan       -- long needs WMA5 above WMA21, and it must have been above on the TWO
+//                PRECEDING candles as well (FAN_BARS = 3 in total). Both are WMAs OF
+//                THE RSI, not of price. One candle of separation can be a single tick
+//                of the fast line crossing and recrossing; three in a row is a fan that
+//                has actually opened. This applies to the 4H and 1D columns. It does
+//                NOT touch the 1D bias column, which tests only RSI against WMA21 and
+//                has never looked at the fan.
 //   flip      -- long needs a GREEN candle whose previous candle was RED, so a symbol
 //                fires on the turn rather than every candle of a run.
 //   htf       -- 4H only: the Day's RSI21 must be above its WMA21 for a long.
@@ -341,6 +359,18 @@ function series(bars,c){
   const r=rsi(cl,c.rsiLen);
   return {cl, e:ema(cl,c.emaLen), r, w5:wma(r,c.w5), w21:wma(r,c.w21)};
 }
+// The fan gate, held over FAN_BARS candles ending at i. Any null inside the window
+// fails it rather than being skipped -- a gate that cannot be evaluated is not passed.
+const FAN_BARS=3;
+function fanHeld(s,i,up){
+  for(let k=0;k<FAN_BARS;k++){
+    const j=i-k; if(j<0) return false;
+    const a=s.w5[j], b=s.w21[j];
+    if(a==null||b==null) return false;
+    if(up ? !(a>b) : !(a<b)) return false;
+  }
+  return true;
+}
 function dayBias(bars,c){
   if(!bars || bars.length < c.rsiLen+c.w21+5) return 0;
   const s=series(bars,c), i=bars.length-1;
@@ -348,7 +378,7 @@ function dayBias(bars,c){
   return s.r[i]>s.w21[i] ? 1 : s.r[i]<s.w21[i] ? -1 : 0;
 }
 function evaluate(bars,c,tf,bias){
-  const need=Math.max(c.rsiLen+c.w21, c.emaLen)+5;
+  const need=Math.max(c.rsiLen+c.w21, c.emaLen)+5+(FAN_BARS-1);
   if(!bars || bars.length<need) return {ok:false, bars:bars?bars.length:0, why:`needs ${need} candles`};
   const s=series(bars,c), i=bars.length-1, b=bars[i];
   if(s.e[i]==null||s.r[i]==null||s.w21[i]==null||s.w5[i]==null)
@@ -363,11 +393,11 @@ function evaluate(bars,c,tf,bias){
   const gL={ dist: dist>=-c.wrongMax && dist<=c.maxDist,
              rsi:  s.r[i]>s.w21[i],
              gap:  (s.r[i]-s.w21[i])>=c.minGap,
-             fan:  s.w5[i]>s.w21[i] };
+             fan:  fanHeld(s,i,true) };
   const gS={ dist: -dist>=-c.wrongMax && -dist<=c.maxDist,
              rsi:  s.r[i]<s.w21[i],
              gap:  (s.w21[i]-s.r[i])>=c.minGap,
-             fan:  s.w5[i]<s.w21[i] };
+             fan:  fanHeld(s,i,false) };
   // CANDLE COLOUR IS UNCONDITIONAL: a long needs a GREEN candle, a short a RED one,
   // whatever the flip tab says. With flip ON that requirement already sits inside the
   // flip gate (green AND previous red), so it is not tested twice and the gate count
@@ -803,7 +833,8 @@ function render(c){
       + (e21Only ? ` \u00b7 ${show.length} aligned with 1D ema21` : '');
   let matched=false;
   document.querySelectorAll('.dtab').forEach(t=>{
-    const on=+t.dataset.d===c.maxDist; t.classList.toggle('on',on); matched=matched||on; });
+    const want=+t.dataset.d>=999 ? Infinity : +t.dataset.d;
+    const on=want===c.maxDist; t.classList.toggle('on',on); matched=matched||on; });
   $('dNote').textContent = matched ? '' : `custom: ${c.maxDist}%`;
   // The flip tab and the Settings dropdown are one setting with two faces, so the tab
   // reads its state from the dropdown rather than keeping a second copy that can drift.
