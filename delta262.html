@@ -100,9 +100,10 @@ tr.detailrow>td{background:var(--panel2);padding:10px 8px;border-bottom:2px soli
 .pane{position:relative}
 .plabel{position:absolute;top:4px;left:7px;font-size:9.5px;letter-spacing:.05em;
         text-transform:uppercase;color:var(--faint);pointer-events:none}
-canvas{width:100%;height:200px;background:var(--bg);border:1px solid var(--line);
+canvas{width:100%;background:var(--bg);border:1px solid var(--line);
        border-radius:6px;display:block}
-canvas.cvRr,canvas.cv4r{height:118px;margin-top:5px}
+canvas.px{height:200px}
+canvas.rs{height:250px;margin-top:5px}
 .plabel.rsil{top:auto;bottom:4px}
 .readout{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:7px;margin-top:10px}
 .ro{background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:6px 8px}
@@ -371,6 +372,23 @@ function fanHeld(s,i,up){
   }
   return true;
 }
+// ARROW TRIGGER (chart marker only -- it scores nothing and gates nothing).
+// Two things must be true on the same candle:
+//   1. the fan is already open -- the SAME fanHeld gate the scanner scores, so
+//      WMA5 above WMA21 on this candle and the two before it for a long, below
+//      for a short;
+//   2. RSI crosses its own WMA5 on THIS candle -- above for a long, below for a
+//      short -- having been on the other side of it on the previous candle.
+// Condition 2 is what makes it fire once. A run of candles with RSI already above
+// WMA5 marks only the one where it first got there, not every candle of the run.
+function crossArrow(s,i){
+  if(i<1) return 0;
+  const r=s.r[i], rp=s.r[i-1], a=s.w5[i], ap=s.w5[i-1];
+  if(r==null||rp==null||a==null||ap==null) return 0;
+  if(r>a && rp<=ap && fanHeld(s,i,true))  return  1;
+  if(r<a && rp>=ap && fanHeld(s,i,false)) return -1;
+  return 0;
+}
 function dayBias(bars,c){
   if(!bars || bars.length < c.rsiLen+c.w21+5) return 0;
   const s=series(bars,c), i=bars.length-1;
@@ -421,11 +439,15 @@ function evaluate(bars,c,tf,bias){
 // ---------------------------------------------------------------- drawing
 function fitCanvas(cv,cssH){
   const dpr=window.devicePixelRatio||1;
-  const w=Math.max(160,Math.round(cv.getBoundingClientRect().width));
-  cv.width=Math.round(w*dpr); cv.height=Math.round(cssH*dpr);
+  const rect=cv.getBoundingClientRect();
+  const w=Math.max(160,Math.round(rect.width));
+  // MEASURED, not assumed. Passing a height that disagreed with the stylesheet is
+  // what made the RSI pane soft: a 118px bitmap stretched over 200px of CSS box.
+  const h=Math.max(60,Math.round(rect.height||cssH));
+  cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr);
   const x=cv.getContext('2d'); x.setTransform(dpr,0,0,dpr,0,0);
-  x.clearRect(0,0,w,cssH);
-  return {x,W:w,H:cssH};
+  x.clearRect(0,0,w,h);
+  return {x,W:w,H:h};
 }
 
 
@@ -454,7 +476,7 @@ function attachCrosshair(cv, repaint){
 
 // livePx, when given, overrides the LAST candle's close for drawing only -- the stored
 // bar is untouched, so nothing that feeds the gates sees a half-formed price.
-function paintCandles(cv,bars,e,c,label,livePx){
+function paintCandles(cv,bars,e,c,label,livePx,ser){
   const {x,W,H}=fitCanvas(cv,200);
   if(!bars||!bars.length){ x.fillStyle='#64748b'; x.font='11px ui-monospace,monospace';
     x.textAlign='center'; x.fillText('no '+label+' data',W/2,H/2); return null; }
@@ -478,6 +500,25 @@ function paintCandles(cv,bars,e,c,label,livePx){
   for(let i=0;i<N;i++){ const v=e[s+i]; if(v==null){on=false;continue;}
     if(!on){x.moveTo(X(i),Y(v));on=true;} else x.lineTo(X(i),Y(v)); }
   x.stroke();
+  // ---- fan + RSI/WMA5 cross arrows ----
+  // Drawn clear of the wick: below the low for a long, above the high for a short,
+  // and nudged back inside the canvas when the candle sits against an edge.
+  if(ser && ser.r && ser.w5){
+    for(let i=0;i<N;i++){
+      const d=crossArrow(ser,s+i); if(!d) continue;
+      const b=at(s+i), cx=X(i), gap=8, len=6, half=4.2;
+      let apex, base;
+      if(d>0){ apex=Y(b.l)+gap; base=apex+len;
+               if(base>H-3){ base=H-3; apex=base-len; } }
+      else   { apex=Y(b.h)-gap; base=apex-len;
+               if(base<3){ base=3; apex=base+len; } }
+      x.beginPath(); x.moveTo(cx,apex); x.lineTo(cx-half,base); x.lineTo(cx+half,base);
+      x.closePath();
+      x.fillStyle = d>0 ? '#22c55e' : '#f0564a'; x.fill();
+      x.strokeStyle='rgba(0,0,0,0.5)'; x.lineWidth=0.8; x.stroke();
+    }
+  }
+
   // the open the distance gate reads
   const lb=bars[bars.length-1];
   if(lb){ x.fillStyle='#e0a458'; x.beginPath();
@@ -524,8 +565,15 @@ function paintRsi(cv,d,c){
   for(let i=s;i<s+N;i++) for(const v of [r[i],w5[i],w11?w11[i]:null,w21[i]])
     if(v!=null&&isFinite(v)){ lo=Math.min(lo,v); hi=Math.max(hi,v); }
   if(!(hi>lo)){ lo=30; hi=70; }
-  lo=Math.min(lo,38); hi=Math.max(hi,62);
+  // SCALE TO THE DATA, not to a fixed 38..62 window. The old clamp held 24 RSI points
+  // open even when the three lines lived inside five of them, which is what made them
+  // look stuck together. 50 stays in view so the midline and its fill still mean
+  // something, and MIN_SPAN stops the pane turning a flat patch into fake drama.
+  const MIN_SPAN=12;
+  lo=Math.min(lo,50); hi=Math.max(hi,50);
+  if(hi-lo<MIN_SPAN){ const mid=(hi+lo)/2; lo=mid-MIN_SPAN/2; hi=mid+MIN_SPAN/2; }
   const pad=(hi-lo)*0.08; lo-=pad; hi+=pad;
+  lo=Math.max(0,lo); hi=Math.min(100,hi);
   const Y=v=>H-8-((v-lo)/(hi-lo))*(H-16), bw=(W-16)/N, X=i=>8+i*bw+bw/2;
 
   // fills first, so the lines sit on top
@@ -587,7 +635,8 @@ function buildDetailRow(tb,sym,tfKey,row,c){
       (tfKey==='1d' ? ['1d','4h'] : ['4h','1d']).map(tf=>
         `<div class="pane"><canvas class="px" data-tf="${tf}"></canvas>`+
         `<div class="plabel">${tf.toUpperCase()} \u00b7 <span style="color:#4ba3c3">ema${c.emaLen}</span>`+
-        ` \u00b7 <span style="color:#e0a458">last open</span></div>`+
+        ` \u00b7 <span style="color:#e0a458">last open</span>`+
+        ` \u00b7 <span style="color:#22c55e">\u25b2</span><span style="color:#f0564a">\u25bc</span> fan + rsi\u00d7wma${c.w5}</div>`+
         `<canvas class="rs" data-tf="${tf}"></canvas>`+
         `<div class="plabel rsil">rsi${c.rsiLen} \u00b7 wma `+
         `<span style="color:#86efac">${c.w5}</span>/<span style="color:#ef4444">${c.w21}</span></div></div>`
@@ -609,7 +658,7 @@ function buildDetailRow(tb,sym,tfKey,row,c){
       if(!cv.isConnected) return;
       const tf=cv.dataset.tf, st=store[sym+'@'+tf];
       const bars=st?st.bars:null, ser=bars&&bars.length?series(bars,c):null;
-      const w=paintCandles(cv,bars,ser?ser.e:[],c,tf,live[sym.replace(/\.P$/,'')]);
+      const w=paintCandles(cv,bars,ser?ser.e:[],c,tf,live[sym.replace(/\.P$/,'')],ser);
       attachCrosshair(cv, draw);
       const rc=td.querySelector(`canvas.rs[data-tf="${tf}"]`);
       paintRsi(rc, (w&&ser) ? {r:ser.r,w5:ser.w5,w11:null,w21:ser.w21,N:w.N,s:w.s} : null, c);
