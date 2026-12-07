@@ -39,6 +39,12 @@ button:disabled{opacity:.5;cursor:default}
 .e9tab.on{border-color:#c489d8;color:#c489d8;background:#241a2b}
 /* A cell whose ema9 setup has fired but which has no full LONG/SHORT yet. */
 .cell.e9{background:#3b2430;color:#f8b4d9;border-color:#7a4560}
+/* The EMA9-vs-EMA21 regime chip that sits beside the signal or the x/6 score. */
+.e9chip{display:inline-block;margin-left:5px;font-style:normal;font-size:9.5px;
+  font-family:var(--mono);letter-spacing:-.2px;opacity:.95;vertical-align:1px}
+.e9chip.up{color:#49c67f}
+.e9chip.dn{color:#e8736b}
+@media(max-width:560px){.e9chip{margin-left:3px;font-size:9px}}
 .atab{font-family:var(--mono);font-size:11.5px;padding:5px 11px;white-space:nowrap}
 .atab.on{border-color:var(--warn);color:var(--warn);background:#2a2113}
 #alertBox{display:none;background:#10212a;border:1px solid var(--accent);border-radius:8px;
@@ -149,8 +155,6 @@ footer{color:var(--faint);font-size:11px;margin-top:18px;line-height:1.6}
     <div><label>Brick sizes (%)</label><input id="cfgBricks" value="0.75, 1.0, 1.5"></div>
     <div><label>EMA length</label><input id="cfgEma" type="number" value="21"></div>
     <div><label>Fast EMA (ema9 switch)</label><input id="cfgEma9" type="number" value="9" title="The fast EMA used by the ema9 switch and drawn on the renko pane. Not read by any of the six gates."></div>
-    <div><label>EMA velocity lookback (bricks)</label><input id="cfgVeloLen" type="number" value="10"></div>
-    <div><label>Min EMA velocity %</label><input id="cfgVelo" type="number" step="0.1" value="1.0"></div>
     <div><label>RSI length</label><input id="cfgRsi" type="number" value="21"></div>
     <div><label>Fast WMA (of RSI)</label><input id="cfgW5" type="number" value="5"></div>
     <div><label>Mid WMA (of RSI)</label><input id="cfgW11" type="number" value="11"></div>
@@ -219,7 +223,6 @@ const cfg = () => ({
   res:$('cfgRes').value.trim(), days:+$('cfgDays').value,
   bricks:$('cfgBricks').value.split(',').map(s=>parseFloat(s)).filter(x=>x>0),
   emaLen:+$('cfgEma').value, emaFast:+$('cfgEma9').value,
-  veloLen:+$('cfgVeloLen').value, veloMin:+$('cfgVelo').value,
   rsiLen:+$('cfgRsi').value, w5:+$('cfgW5').value, w11:+$('cfgW11').value, w21:+$('cfgW21').value,
   wick:$('cfgWick').value==='on',
   stP:+$('cfgStP').value, stF:+$('cfgStF').value, every:+$('cfgEvery').value,
@@ -250,6 +253,13 @@ function wma(v,n){const o=[],den=n*(n+1)/2;
     let s=0,ok=true;
     for(let j=0;j<n;j++){const x=v[i-n+1+j]; if(x===null||x===undefined){ok=false;break;} s+=x*(j+1);}
     o.push(ok?s/den:null);} return o;}
+// 1 -> "1st", 2 -> "2nd" ... used for the signal count since the EMA9/EMA21 cross.
+function ordinal(n){
+  if(!n) return '';
+  const t=n%100;
+  if(t>=11&&t<=13) return n+'th';
+  return n+({1:'st',2:'nd',3:'rd'}[n%10]||'th');
+}
 function ema(v,n){const o=[],k=2/(n+1);let e=null;
   for(let i=0;i<v.length;i++){ if(i<n-1){o.push(null);continue;}
     if(e===null){let s=0;for(let j=0;j<n;j++)s+=v[j];e=s/n;} else e=v[i]*k+e*(1-k);
@@ -562,15 +572,14 @@ function evaluate(bars,pct,c,sym){
   const ov=c.overrides[(sym||'').replace(/\.P$/,'')+'@'+pct];
   const tk=tickOf(sym);
   const b=renko(bars,pct,c.brickMode,ov,tk,c.src,c.wick);
-  const need=Math.max(c.rsiLen+c.w21, c.stP, c.emaLen+c.veloLen)+2;
+  const need=Math.max(c.rsiLen+c.w21, c.stP, c.emaLen, c.emaFast)+2;
   if(b.length<need) return {ok:false, bricks:b.length, tick:tk, why:`needs ${need} bricks`};
   const cl=b.map(x=>x.c);
   const r=rsi(cl,c.rsiLen), w5=wma(r,c.w5), w21=wma(r,c.w21), e=ema(cl,c.emaLen);
   const w11=wma(r,c.w11);          // display only -- the signal gates do not read it
   const e9=ema(cl,c.emaFast);      // fast EMA for the ema9 switch, not a gate
   const {dirs,line}=supertrend(b,c.stF,c.stP);
-  const i=b.length-1, ePrev=e[i-c.veloLen];
-  const velo=(ePrev&&ePrev!==0)?(e[i]-ePrev)/ePrev*100:0;
+  const i=b.length-1;
   const stUp=dirs[i]===1;
 
   // THE ENTRY TRIGGER: the first opposite-colour brick, same as V59's
@@ -583,8 +592,11 @@ function evaluate(bars,pct,c,sym){
   const flipS = b[i].dir===-1 && b[i-1].dir===1;
   const needFlip = c.mode==='signal';
 
-  const g ={ st:stUp,  ema:cl[i]>e[i], velo:velo>=c.veloMin,  rsi:r[i]>w21[i], fan:w5[i]>w21[i], flip:!needFlip||flipL };
-  const gs={ st:!stUp, ema:cl[i]<e[i], velo:velo<=-c.veloMin, rsi:r[i]<w21[i], fan:w5[i]<w21[i], flip:!needFlip||flipS };
+  // EMA9 vs EMA21 replaces the old EMA-velocity gate as a CORE condition: a long needs
+  // the fast EMA above the slow one, a short needs it below. Still six gates, so the
+  // x/6 score means the same thing it always did.
+  const g ={ st:stUp,  ema:cl[i]>e[i], e9x:e9[i]>e[i], rsi:r[i]>w21[i], fan:w5[i]>w21[i], flip:!needFlip||flipL };
+  const gs={ st:!stUp, ema:cl[i]<e[i], e9x:e9[i]<e[i], rsi:r[i]<w21[i], fan:w5[i]<w21[i], flip:!needFlip||flipS };
   const long=Object.values(g).every(Boolean), short=Object.values(gs).every(Boolean);
   // Near-miss score. With no hits on screen there is nothing to check the maths against,
   // so every evaluated cell reports how many conditions passed on its stronger side and
@@ -598,10 +610,49 @@ function evaluate(bars,pct,c,sym){
   const e9L = e9ready && e9[i]>e[i] && cl[i-1]<e9[i-1] && cl[i]>e9[i] && flipL;
   const e9S = e9ready && e9[i]<e[i] && cl[i-1]>e9[i-1] && cl[i]<e9[i] && flipS;
 
+  // =================================================================================
+  // EMA9 REGIME AND THE SIGNAL ORDINAL
+  // ---------------------------------------------------------------------------------
+  // Find the brick where EMA9 last crossed EMA21, then walk forward from it counting
+  // every brick that satisfies ALL SIX gates on the regime's own side. The flip is
+  // REQUIRED for the count whatever the screen mode is set to, because a signal is the
+  // opposite-colour brick -- that is what makes each count a separate trade rather than
+  // the same condition held for several bricks.
+  //
+  // The count resets at the cross, by construction: the walk starts there. While EMA9
+  // stays above EMA21 you get Long 1st, Long 2nd, Long 3rd; the moment it crosses down,
+  // the next one is Short 1st.
+  // =================================================================================
+  const e9ok  = e9[i]!=null && e[i]!=null;
+  const e9Up  = e9ok && e9[i]>e[i];
+  const gatesAt=(k,isLong)=>{
+    if(k<1 || e9[k]==null || e[k]==null || w21[k]==null || w5[k]==null || r[k]==null) return null;
+    const up=dirs[k]===1;
+    const fl = isLong ? (b[k].dir===1 && b[k-1].dir===-1) : (b[k].dir===-1 && b[k-1].dir===1);
+    return isLong
+      ? {st:up,  ema:cl[k]>e[k], e9x:e9[k]>e[k], rsi:r[k]>w21[k], fan:w5[k]>w21[k], flip:fl}
+      : {st:!up, ema:cl[k]<e[k], e9x:e9[k]<e[k], rsi:r[k]<w21[k], fan:w5[k]<w21[k], flip:fl};
+  };
+  let crossIdx=1;
+  for(let k=i;k>0;k--){
+    if(e9[k]==null||e9[k-1]==null||e[k]==null||e[k-1]==null){ crossIdx=k+1; break; }
+    if((e9[k]>e[k]) !== (e9[k-1]>e[k-1])){ crossIdx=k; break; }
+    crossIdx=k;
+  }
+  let seq=0, seqNow=0;
+  if(e9ok){
+    for(let k=Math.max(crossIdx,1); k<=i; k++){
+      const gg=gatesAt(k,e9Up);
+      if(gg && Object.values(gg).every(Boolean)){ seq++; if(k===i) seqNow=seq; }
+    }
+  }
+  const barsSinceCross = i-crossIdx;
+
   const nL=Object.values(g).filter(Boolean).length, nS=Object.values(gs).filter(Boolean).length;
   const side = nL>=nS ? g : gs, sideN = Math.max(nL,nS), total=Object.keys(g).length;
   const failed = Object.keys(side).filter(k=>!side[k]);
-  return {ok:true,bricks:b.length,tick:tk,ovUsed:ov>0,b,cl,r,w5,w11,w21,e,e9,e9L,e9S,dirs,line,i,velo,needFlip,total,
+  return {ok:true,bricks:b.length,tick:tk,ovUsed:ov>0,b,cl,r,w5,w11,w21,e,e9,e9L,e9S,dirs,line,i,needFlip,total,
+          e9ok,e9Up,seq,seqNow,barsSinceCross,
           size: b.length?Math.abs(b[i].c-b[i].o):0, score:sideN, failed,
           scoreSide: nL>=nS?'long':'short',
           sig: long?1:short?-1:0, gates: long?g:short?gs:g, dirLabel: long?'LONG':short?'SHORT':'—'};
@@ -793,9 +844,22 @@ function render(c){
       if(!ev) sp.textContent='…';
       else if(!ev.ok){ sp.textContent='·';
         sp.title=`only ${ev.bricks} bricks — ${ev.why}. Already deepened to the max history.`; }
-      else if(sig) sp.textContent=ev.dirLabel;
-      else { sp.textContent=`${ev.score}/${ev.total}`;
-        sp.title=`closest side: ${ev.scoreSide}. failing: ${ev.failed.join(', ')}`
+      else {
+        // The ordinal counts signals since EMA9 last crossed EMA21 -- "LONG 2nd" is the
+        // second long this side of the cross. The E9 chip beside it is the regime, so a
+        // near-miss row still tells you which way the fast EMA is pointing.
+        if(sig) sp.textContent = ev.seqNow ? `${ev.dirLabel} ${ordinal(ev.seqNow)}` : ev.dirLabel;
+        else    sp.textContent = `${ev.score}/${ev.total}`;
+        if(ev.e9ok){
+          const chip=document.createElement('i');
+          chip.className='e9chip '+(ev.e9Up?'up':'dn');
+          chip.textContent = ev.e9Up?'E9\u2191':'E9\u2193';
+          sp.appendChild(chip);
+        }
+        sp.title = (sig ? `${ev.dirLabel} — signal ${ev.seqNow} of ${ev.seq} since the cross`
+                        : `closest side: ${ev.scoreSide}. failing: ${ev.failed.join(', ')}`)
+          + (ev.e9ok ? `\nEMA9 ${ev.e9Up?'above':'below'} EMA21 for ${ev.barsSinceCross} bricks · `
+                     + `${ev.seq} signal${ev.seq===1?'':'s'} so far this side of the cross` : '')
           + (e9hit ? `\nema9 setup: ${ev.e9L?'LONG':'SHORT'}` : ''); }
       if(selected&&selected.sym===sym&&selected.k===k) sp.classList.add('sel');
       // Touching the selected cell again closes the panel.
@@ -829,10 +893,11 @@ function fitCanvas(cv,cssH){
   return {x,W:w,H:h};
 }
 
-// RENKO PANE. EMA21 is stroked segment by segment and coloured by the EMA VELOCITY at
-// that brick -- red where the magnitude reaches your threshold, grey where it does not
-// -- so you see the stretch of the move that satisfies the velocity gate, not just the
-// single reading in the tile below. Magnitude, so short setups colour too.
+// RENKO PANE. EMA21 is stroked segment by segment and coloured by WHICH SIDE OF IT THE
+// EMA9 SITS at that brick -- green where EMA9 is above, red where it is below -- so the
+// stretch that satisfies the core EMA9/EMA21 gate is visible along the whole line, not
+// just as the single reading in the tile below. (It used to be coloured by EMA velocity;
+// that gate is gone.)
 function paintRenko(cv,ev,c){
   const {x,W,H}=fitCanvas(cv,200);
   const N=Math.min(W<420?26:46,ev.b.length), s=ev.b.length-N, view=ev.b.slice(s);
@@ -859,14 +924,11 @@ function paintRenko(cv,ev,c){
     if(v0==null||v1==null||d0==null||d1==null||d0!==d1) continue;
     x.beginPath(); x.strokeStyle = d1===1 ? '#16a34a' : '#dc2626';
     x.moveTo(8+(i-1)*bw+bw/2,Y(v0)); x.lineTo(8+i*bw+bw/2,Y(v1)); x.stroke(); }
-  const vl=c.veloLen;
-  const veloAt=i=>{ const a=ev.e[i-vl], b=ev.e[i];
-    return (a&&b&&a!==0)?Math.abs((b-a)/a*100):0; };
   x.lineWidth=1.9;
   for(let i=1;i<N;i++){
     const p=ev.e[s+i-1], q=ev.e[s+i]; if(p==null||q==null) continue;
     x.beginPath();
-    x.strokeStyle = veloAt(s+i)>=c.veloMin ? '#d6504a' : '#8b98a6';
+    x.strokeStyle = (ev.e9[s+i]!=null && ev.e[s+i]!=null && ev.e9[s+i]>ev.e[s+i]) ? '#2e9e5b' : '#d6504a';
     x.moveTo(8+(i-1)*bw+bw/2,Y(p)); x.lineTo(8+i*bw+bw/2,Y(q)); x.stroke(); }
   // The fast EMA, coloured segment by segment by WHICH SIDE OF EMA21 it is on --
   // green above, red below -- the same reading as the ema9 plot in your Pine cross
@@ -993,7 +1055,7 @@ function buildDetailRow(tb,sym,pct,ev,c){
       `<div class="pane"><canvas class="cvR"></canvas>`+
         `<div class="plabel">renko · ST <span style="color:#16a34a">up</span>/`+
         `<span style="color:#dc2626">down</span> · ema${c.emaLen} `+
-        `<span style="color:#d6504a">red</span> = velocity ≥ ${c.veloMin}% · `+
+        `<span style="color:#2e9e5b">green</span> = EMA9 above EMA21 · `+
         `ema${c.emaFast} <span style="color:#22c55e">above</span>/`+
         `<span style="color:#ef4444">below</span> ema${c.emaLen}`+
         (ev.e9L||ev.e9S ? ` · <span style="color:#f8b4d9">ema9 setup: ${ev.e9L?'LONG':'SHORT'}</span>` : '')+
@@ -1013,7 +1075,7 @@ function buildDetailRow(tb,sym,pct,ev,c){
     `<div class="readout">`+
       mk('SuperTrend', ev.dirs[ev.i]===1?'UP':'DOWN', g.st)+
       mk('vs EMA'+c.emaLen, (ev.cl[ev.i]>ev.e[ev.i]?'above':'below'), g.ema)+
-      mk('EMA velocity', ev.velo.toFixed(2)+'%', g.velo)+
+      mk('EMA9 vs EMA21', (ev.e9Up?'EMA9 above':'EMA9 below')+' · '+ev.seq+' signal'+(ev.seq===1?'':'s')+' since cross', g.e9x)+
       mk('RSI vs WMA'+c.w21, ev.r[ev.i].toFixed(1)+' / '+ev.w21[ev.i].toFixed(1), g.rsi)+
       mk('WMA'+c.w5+' vs '+c.w21, ev.w5[ev.i].toFixed(1)+' / '+ev.w21[ev.i].toFixed(1), g.fan)+
       (ev.needFlip ? mk('First opp. brick',
